@@ -1,64 +1,70 @@
 
-import json
-import random
-import time
-from pathlib import Path
+# ============================================================
+# FOOD101 - PDC ASSIGNMENT 2
+# SELF-CONTAINED TRAINING CELL
+# Student: FA23-BCS-144
+# ResNet50 | 2 epochs | 2 x T4
+# ============================================================
 
-import numpy as np
+import os
+import json
+import time
+import random
+import shutil
+from pathlib import Path
+from zipfile import ZipFile, ZIP_DEFLATED
+
 import torch
 import torch.nn as nn
-from PIL import Image
+import torch.optim as optim
+
 from torch.utils.data import Dataset, DataLoader
 from torchvision import models, transforms
-from tqdm import tqdm
-
+from torchvision.models import ResNet50_Weights
+from PIL import Image
+from tqdm.auto import tqdm
+from IPython.display import display, FileLink, Markdown
 
 # ============================================================
-# STUDENT CONFIGURATION
+# 1. CONFIGURATION
 # ============================================================
 
 STUDENT_ID = "FA23-BCS-144"
-STUDENT_NAME = "MOMINA KHALID"
 
 SEED = 834313435
-DATASET = "dansbecker/food-101"
+EPOCHS = 2
+BATCH_SIZE = 32
+NUM_WORKERS = 2
 
 TRAIN_FRAC = 0.70
 TEST_FRAC = 0.20
 
-EPOCHS = 15
-BATCH_SIZE = 64
-NUM_WORKERS = 4
-LEARNING_RATE = 0.01
-
-MODEL_VERSION = "food101-resnet50-v1"
-
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 GPU_COUNT = torch.cuda.device_count()
 
-OUTPUT_DIR = Path("/kaggle/working")
-OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+WORK = Path("/kaggle/working")
 
+print("=" * 65)
+print("FOOD101 TRAINING")
+print("=" * 65)
+print("Student:", STUDENT_ID)
+print("Device:", DEVICE)
+print("GPU count:", GPU_COUNT)
+
+for i in range(GPU_COUNT):
+    print(f"GPU {i}: {torch.cuda.get_device_name(i)}")
+
+if GPU_COUNT != 2:
+    raise RuntimeError(
+        "This assignment requires 2 Kaggle T4 GPUs. "
+        "Enable GPU T4 x2 in Notebook Settings."
+    )
 
 # ============================================================
-# REPRODUCIBILITY
+# 2. FIND DATASET AUTOMATICALLY
 # ============================================================
 
-random.seed(SEED)
-np.random.seed(SEED)
-torch.manual_seed(SEED)
-
-if torch.cuda.is_available():
-    torch.cuda.manual_seed_all(SEED)
-
-torch.backends.cudnn.benchmark = True
-
-
-# ============================================================
-# FIND FOOD-101 DATASET
-# ============================================================
-
-POSSIBLE_DATA_DIRS = [
+DATA_CANDIDATES = [
     Path("/kaggle/input/datasets/dansbecker/food-101/food-101/food-101"),
     Path("/kaggle/input/food-101/food-101"),
     Path("/kaggle/input/food-101"),
@@ -66,83 +72,127 @@ POSSIBLE_DATA_DIRS = [
 
 DATA_DIR = None
 
-for candidate in POSSIBLE_DATA_DIRS:
-    if (candidate / "meta" / "classes.txt").exists():
+for candidate in DATA_CANDIDATES:
+    if (candidate / "images").is_dir() and (
+        candidate / "meta" / "classes.txt"
+    ).is_file():
         DATA_DIR = candidate
         break
 
 if DATA_DIR is None:
     raise FileNotFoundError(
-        "Food-101 dataset not found. Check the Kaggle dataset attachment."
+        "Food101 dataset not found. Available Kaggle inputs:\n"
+        + "\n".join(str(p) for p in Path("/kaggle/input").iterdir())
     )
 
 IMAGE_DIR = DATA_DIR / "images"
 META_DIR = DATA_DIR / "meta"
 
-print("Dataset:", DATA_DIR)
-print("Device:", DEVICE)
-print("GPU count:", GPU_COUNT)
-
-for i in range(GPU_COUNT):
-    print(f"GPU {i}: {torch.cuda.get_device_name(i)}")
-
+print("\nDataset:", DATA_DIR)
 
 # ============================================================
-# EXACT DETERMINISTIC SPLIT
-# Same algorithm as the supplied split.py
+# 3. LOAD CLASSES AND REBUILD EXACT SPLIT
 # ============================================================
 
-def create_split():
-    classes = [
-        line.strip()
-        for line in open(META_DIR / "classes.txt")
-        if line.strip()
-    ]
+classes = [
+    line.strip()
+    for line in (META_DIR / "classes.txt").read_text().splitlines()
+    if line.strip()
+]
 
-    per_class = {c: [] for c in classes}
+assert len(classes) == 101, f"Expected 101 classes, got {len(classes)}"
 
-    for filename in ("train.txt", "test.txt"):
-        with open(META_DIR / filename) as f:
-            for line in f:
-                item = line.strip()
-                if item:
-                    per_class[item.split("/")[0]].append(item)
+class_to_idx = {
+    name: idx for idx, name in enumerate(classes)
+}
 
-    train_items = []
-    test_items = []
-    reserved_items = []
+per_class = {name: [] for name in classes}
 
-    for class_index, class_name in enumerate(sorted(classes)):
-        items = sorted(per_class[class_name])
+for metadata_file in ["train.txt", "test.txt"]:
 
-        random.Random(SEED * 1000 + class_index).shuffle(items)
+    metadata_path = META_DIR / metadata_file
 
-        a = round(len(items) * TRAIN_FRAC)
-        b = round(len(items) * (TRAIN_FRAC + TEST_FRAC))
+    if not metadata_path.exists():
+        raise FileNotFoundError(metadata_path)
 
-        train_items += items[:a]
-        test_items += items[a:b]
-        reserved_items += items[b:]
+    with open(metadata_path) as f:
+        for line in f:
+            item = line.strip()
 
-    return sorted(classes), train_items, test_items, reserved_items
+            if item:
+                class_name = item.split("/")[0]
 
+                if class_name not in per_class:
+                    raise ValueError(f"Unknown class: {class_name}")
 
-classes, train_items, test_items, reserved_items = create_split()
+                per_class[class_name].append(item)
 
-print("\nSplit verification")
+train = []
+test = []
+reserved = []
+
+for class_index, class_name in enumerate(sorted(classes)):
+
+    ids = sorted(per_class[class_name])
+
+    # Same deterministic stratified shuffle used by split.py.
+    random.Random(SEED * 1000 + class_index).shuffle(ids)
+
+    a = round(len(ids) * TRAIN_FRAC)
+    b = round(len(ids) * (TRAIN_FRAC + TEST_FRAC))
+
+    train.extend(ids[:a])
+    test.extend(ids[a:b])
+    reserved.extend(ids[b:])
+
+print("\nDataset split:")
+print("Training:", len(train))
+print("Testing:", len(test))
+print("Reserved:", len(reserved))
 print("Classes:", len(classes))
-print("Training images:", len(train_items))
-print("Testing images:", len(test_items))
-print("Reserved images:", len(reserved_items))
 
-assert len(classes) == 101
-assert len(train_items) == 70700
-assert len(test_items) == 20200
-assert len(reserved_items) == 10100
+assert len(train) == 70700
+assert len(test) == 20200
+assert len(reserved) == 10100
+
+# Save labels and split files immediately.
+(WORK / "classes.txt").write_text("\n".join(classes))
+(WORK / "train.txt").write_text("\n".join(train))
+(WORK / "test.txt").write_text("\n".join(test))
+
+# ============================================================
+# 4. DATASET CLASS
+# ============================================================
+
+class Food101Dataset(Dataset):
+
+    def __init__(self, samples, transform=None):
+        self.samples = samples
+        self.transform = transform
+
+    def __len__(self):
+        return len(self.samples)
+
+    def __getitem__(self, index):
+
+        image_id = self.samples[index]
+
+        image_path = IMAGE_DIR / (image_id + ".jpg")
+
+        with Image.open(image_path) as img:
+            image = img.convert("RGB")
+
+        label_name = image_id.split("/")[0]
+        label = class_to_idx[label_name]
+
+        if self.transform:
+            image = self.transform(image)
+
+        return image, label
 
 
 # ============================================================
-# DATA TRANSFORMS
+# 5. TRANSFORMS
 # ============================================================
 
 train_transform = transforms.Compose([
@@ -170,63 +220,21 @@ test_transform = transforms.Compose([
     )
 ])
 
+train_dataset = Food101Dataset(train, train_transform)
+test_dataset = Food101Dataset(test, test_transform)
 
 # ============================================================
-# FOOD-101 DATASET CLASS
+# 6. MEMORY-CONTROLLED DATALOADERS
 # ============================================================
-
-class Food101Dataset(Dataset):
-
-    def __init__(self, items, class_names, transform=None):
-        self.items = items
-        self.class_names = class_names
-        self.class_to_idx = {
-            name: index
-            for index, name in enumerate(class_names)
-        }
-        self.transform = transform
-
-    def __len__(self):
-        return len(self.items)
-
-    def __getitem__(self, index):
-        item = self.items[index]
-
-        class_name, image_id = item.split("/")
-
-        image_path = (
-            IMAGE_DIR / class_name / f"{image_id}.jpg"
-        )
-
-        image = Image.open(image_path).convert("RGB")
-
-        label = self.class_to_idx[class_name]
-
-        if self.transform:
-            image = self.transform(image)
-
-        return image, label
-
-
-train_dataset = Food101Dataset(
-    train_items,
-    classes,
-    train_transform
-)
-
-test_dataset = Food101Dataset(
-    test_items,
-    classes,
-    test_transform
-)
-
 
 train_loader = DataLoader(
     train_dataset,
     batch_size=BATCH_SIZE,
     shuffle=True,
     num_workers=NUM_WORKERS,
-    pin_memory=torch.cuda.is_available()
+    pin_memory=True,
+    drop_last=False,
+    persistent_workers=False
 )
 
 test_loader = DataLoader(
@@ -234,19 +242,23 @@ test_loader = DataLoader(
     batch_size=BATCH_SIZE,
     shuffle=False,
     num_workers=NUM_WORKERS,
-    pin_memory=torch.cuda.is_available()
+    pin_memory=True,
+    persistent_workers=False
 )
 
+print("\nTraining batches:", len(train_loader))
+print("Testing batches:", len(test_loader))
+print("Batch size:", BATCH_SIZE)
 
 # ============================================================
-# RESNET-50 MODEL
+# 7. LOAD IMAGENET-PRETRAINED RESNET50
 # ============================================================
 
-print("\nLoading pretrained ResNet-50...")
+print("\nLoading pretrained ResNet50...")
 
-weights = models.ResNet50_Weights.IMAGENET1K_V2
-
-model = models.resnet50(weights=weights)
+model = models.resnet50(
+    weights=ResNet50_Weights.IMAGENET1K_V2
+)
 
 model.fc = nn.Linear(
     model.fc.in_features,
@@ -255,40 +267,96 @@ model.fc = nn.Linear(
 
 model = model.to(DEVICE)
 
-if GPU_COUNT > 1:
-    print(f"Using DataParallel across {GPU_COUNT} GPUs")
-    model = nn.DataParallel(model)
-
-
-# ============================================================
-# LOSS, OPTIMIZER AND SCHEDULER
-# ============================================================
+model = nn.DataParallel(model)
 
 criterion = nn.CrossEntropyLoss()
 
-optimizer = torch.optim.SGD(
+optimizer = optim.SGD(
     model.parameters(),
-    lr=LEARNING_RATE,
+    lr=0.01,
     momentum=0.9,
     weight_decay=0.0001
 )
 
-scheduler = torch.optim.lr_scheduler.StepLR(
-    optimizer,
-    step_size=5,
-    gamma=0.1
-)
+scaler = torch.amp.GradScaler("cuda")
 
-scaler = torch.cuda.amp.GradScaler(
-    enabled=torch.cuda.is_available()
-)
+# ============================================================
+# 8. SAFE CHECKPOINT SAVING
+# ============================================================
+
+def get_state_dict():
+
+    return {
+        key: value.detach().cpu()
+        for key, value in model.module.state_dict().items()
+    }
+
+
+def safe_save(state, destination):
+
+    destination = Path(destination)
+    temporary = destination.with_suffix(
+        destination.suffix + ".tmp"
+    )
+
+    torch.save(state, temporary)
+    os.replace(temporary, destination)
+
+
+MODEL_PATH = WORK / "model.pt"
+LATEST_PATH = WORK / "model_latest.pt"
+METRICS_PATH = WORK / "metrics.json"
+
+# ============================================================
+# 9. EVALUATION
+# ============================================================
+
+def evaluate():
+
+    model.eval()
+
+    correct = 0
+    total = 0
+    total_loss = 0.0
+
+    with torch.inference_mode():
+
+        for images, labels in tqdm(
+            test_loader,
+            desc="Evaluating",
+            leave=False
+        ):
+
+            images = images.to(DEVICE, non_blocking=True)
+            labels = labels.to(DEVICE, non_blocking=True)
+
+            with torch.autocast(
+                device_type="cuda",
+                dtype=torch.float16
+            ):
+                outputs = model(images)
+                loss = criterion(outputs, labels)
+
+            total_loss += loss.item() * labels.size(0)
+            correct += (outputs.argmax(1) == labels).sum().item()
+            total += labels.size(0)
+
+    return total_loss / total, correct / total
 
 
 # ============================================================
-# TRAINING AND EVALUATION
+# 10. TRAINING
 # ============================================================
 
-def train_one_epoch(epoch):
+best_accuracy = 0.0
+best_loss = None
+total_start = time.time()
+
+epoch_history = []
+
+for epoch in range(EPOCHS):
+
+    epoch_start = time.time()
 
     model.train()
 
@@ -298,7 +366,7 @@ def train_one_epoch(epoch):
 
     progress = tqdm(
         train_loader,
-        desc=f"Epoch {epoch}/{EPOCHS} Training"
+        desc=f"Epoch {epoch + 1}/{EPOCHS}"
     )
 
     for images, labels in progress:
@@ -308,10 +376,10 @@ def train_one_epoch(epoch):
 
         optimizer.zero_grad(set_to_none=True)
 
-        with torch.cuda.amp.autocast(
-            enabled=torch.cuda.is_available()
+        with torch.autocast(
+            device_type="cuda",
+            dtype=torch.float16
         ):
-
             outputs = model(images)
             loss = criterion(outputs, labels)
 
@@ -319,14 +387,11 @@ def train_one_epoch(epoch):
         scaler.step(optimizer)
         scaler.update()
 
-        running_loss += loss.item() * images.size(0)
+        running_loss += loss.item() * labels.size(0)
 
         predictions = outputs.argmax(dim=1)
 
-        correct += (
-            predictions == labels
-        ).sum().item()
-
+        correct += (predictions == labels).sum().item()
         total += labels.size(0)
 
         progress.set_postfix(
@@ -334,173 +399,142 @@ def train_one_epoch(epoch):
             accuracy=f"{100 * correct / total:.2f}%"
         )
 
-    return (
-        running_loss / total,
-        100 * correct / total
-    )
-
-
-@torch.no_grad()
-def evaluate():
-
-    model.eval()
-
-    running_loss = 0.0
-    correct = 0
-    total = 0
-
-    progress = tqdm(
-        test_loader,
-        desc="Testing"
-    )
-
-    for images, labels in progress:
-
-        images = images.to(DEVICE, non_blocking=True)
-        labels = labels.to(DEVICE, non_blocking=True)
-
-        with torch.cuda.amp.autocast(
-            enabled=torch.cuda.is_available()
-        ):
-
-            outputs = model(images)
-            loss = criterion(outputs, labels)
-
-        running_loss += loss.item() * images.size(0)
-
-        predictions = outputs.argmax(dim=1)
-
-        correct += (
-            predictions == labels
-        ).sum().item()
-
-        total += labels.size(0)
-
-        progress.set_postfix(
-            accuracy=f"{100 * correct / total:.2f}%"
-        )
-
-    return (
-        running_loss / total,
-        100 * correct / total
-    )
-
-
-# ============================================================
-# COMPLETE TRAINING
-# ============================================================
-
-start_time = time.time()
-
-best_accuracy = 0.0
-best_state = None
-history = []
-
-for epoch in range(1, EPOCHS + 1):
-
-    print("\n" + "=" * 65)
-    print(f"STUDENT: {STUDENT_ID}")
-    print(f"EPOCH {epoch}/{EPOCHS}")
-    print("=" * 65)
-
-    epoch_start = time.time()
-
-    train_loss, train_accuracy = train_one_epoch(epoch)
+    train_loss = running_loss / total
+    train_accuracy = correct / total
 
     test_loss, test_accuracy = evaluate()
 
-    scheduler.step()
-
     epoch_minutes = (time.time() - epoch_start) / 60
 
-    print("\nEPOCH RESULTS")
-    print("-" * 65)
-    print(f"Epoch: {epoch}/{EPOCHS}")
-    print(f"Training Loss: {train_loss:.4f}")
-    print(f"Training Accuracy: {train_accuracy:.2f}%")
-    print(f"Testing Loss: {test_loss:.4f}")
-    print(f"Testing Accuracy: {test_accuracy:.2f}%")
-    print(f"Epoch Time: {epoch_minutes:.2f} minutes")
+    print("\n" + "=" * 60)
+    print(f"EPOCH {epoch + 1}/{EPOCHS} RESULTS")
+    print("=" * 60)
+    print(f"Training loss: {train_loss:.4f}")
+    print(f"Training accuracy: {train_accuracy * 100:.2f}%")
+    print(f"Testing loss: {test_loss:.4f}")
+    print(f"Testing accuracy: {test_accuracy * 100:.2f}%")
+    print(f"Epoch time: {epoch_minutes:.2f} minutes")
 
-    history.append({
-        "epoch": epoch,
+    epoch_history.append({
+        "epoch": epoch + 1,
         "train_loss": train_loss,
         "train_accuracy": train_accuracy,
         "test_loss": test_loss,
         "test_accuracy": test_accuracy,
-        "epoch_minutes": epoch_minutes
+        "minutes": round(epoch_minutes, 2)
     })
 
+    # Always preserve the latest completed epoch.
+    state = get_state_dict()
+    safe_save(state, LATEST_PATH)
+
+    # Preserve the best model.
     if test_accuracy > best_accuracy:
 
         best_accuracy = test_accuracy
+        best_loss = test_loss
 
-        source_model = (
-            model.module if isinstance(model, nn.DataParallel)
-            else model
+        safe_save(state, MODEL_PATH)
+
+        print("Best model checkpoint updated.")
+
+    # Save metrics after each epoch.
+    metrics = {
+        "student_id": STUDENT_ID,
+        "accuracy": best_accuracy,
+        "model_version": "build-1",
+        "trained_on_batch": "none",
+        "gpus": GPU_COUNT,
+        "train_minutes": round(
+            (time.time() - total_start) / 60, 2
         )
+    }
 
-        best_state = {
-            key: value.detach().cpu().clone()
-            for key, value in source_model.state_dict().items()
-        }
+    METRICS_PATH.write_text(
+        json.dumps(metrics, indent=4)
+    )
 
-    print("-" * 65)
-    print(f"Best Accuracy So Far: {best_accuracy:.2f}%")
+    # Release temporary GPU memory.
+    del state
+    torch.cuda.empty_cache()
 
+    print(f"Best accuracy so far: {best_accuracy * 100:.2f}%")
 
 # ============================================================
-# SAVE FINAL MODEL AND METRICS
+# 11. FINALIZE FILES
 # ============================================================
 
-total_minutes = (time.time() - start_time) / 60
-
-if best_state is None:
-    raise RuntimeError("Training did not produce a model checkpoint.")
-
-checkpoint = {
-    "architecture": "resnet50",
-    "model_state_dict": best_state,
-    "classes": classes,
-    "student_id": STUDENT_ID,
-    "model_version": MODEL_VERSION
-}
-
-torch.save(
-    checkpoint,
-    OUTPUT_DIR / "model.pt"
-)
-
-(OUTPUT_DIR / "classes.txt").write_text(
-    "\n".join(classes) + "\n"
-)
+total_minutes = (time.time() - total_start) / 60
 
 metrics = {
-    "accuracy": round(best_accuracy / 100, 6),
-    "model_version": MODEL_VERSION,
-    "trained_on_batch": "initial",
-    "gpus": GPU_COUNT,
-    "train_minutes": round(total_minutes, 2),
     "student_id": STUDENT_ID,
-    "epochs": EPOCHS,
-    "classes": len(classes),
-    "training_images": len(train_items),
-    "testing_images": len(test_items),
-    "reserved_images": len(reserved_items),
-    "history": history
+    "accuracy": best_accuracy,
+    "model_version": "build-1",
+    "trained_on_batch": "none",
+    "gpus": GPU_COUNT,
+    "train_minutes": round(total_minutes, 2)
 }
 
-with open(OUTPUT_DIR / "metrics.json", "w") as f:
-    json.dump(metrics, f, indent=4)
+METRICS_PATH.write_text(
+    json.dumps(metrics, indent=4)
+)
+
+history_path = WORK / "training_history.json"
+
+history_path.write_text(
+    json.dumps(epoch_history, indent=4)
+)
+
+# ============================================================
+# 12. CREATE DOWNLOADABLE ZIP
+# ============================================================
+
+ZIP_PATH = WORK / "food101_final_model.zip"
+
+with ZipFile(ZIP_PATH, "w", ZIP_DEFLATED) as archive:
+
+    archive.write(MODEL_PATH, "model.pt")
+    archive.write(WORK / "classes.txt", "classes.txt")
+    archive.write(METRICS_PATH, "metrics.json")
+    archive.write(history_path, "training_history.json")
+
+# ============================================================
+# 13. VERIFY AND DISPLAY DOWNLOAD LINKS
+# ============================================================
 
 print("\n" + "=" * 65)
 print("TRAINING COMPLETED")
 print("=" * 65)
-print("Student:", STUDENT_ID)
-print("Best testing accuracy:", f"{best_accuracy:.2f}%")
-print("Total training minutes:", round(total_minutes, 2))
-print("GPUs:", GPU_COUNT)
-print("Saved files:")
-print(OUTPUT_DIR / "model.pt")
-print(OUTPUT_DIR / "metrics.json")
-print(OUTPUT_DIR / "classes.txt")
+
+print("Best accuracy:", f"{best_accuracy * 100:.2f}%")
+print("Training time:", f"{total_minutes:.2f} minutes")
+
+for filename in [
+    "model.pt",
+    "classes.txt",
+    "metrics.json",
+    "training_history.json",
+    "food101_final_model.zip"
+]:
+    file_path = WORK / filename
+    print(
+        f"{filename}: "
+        f"{file_path.stat().st_size / (1024 * 1024):.2f} MB"
+    )
+
+print("\nDOWNLOAD YOUR FILES:")
+
+# FileLink creates the notebook's file-download links.
+os.chdir(WORK)
+
+display(Markdown("## Individual downloads"))
+
+for filename in [
+    "model.pt",
+    "classes.txt",
+    "metrics.json",
+    "food101_final_model.zip"
+]:
+    display(FileLink(filename))
+
+print("\nAll files saved in:", WORK)
